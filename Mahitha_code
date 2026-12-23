@@ -1,0 +1,192 @@
+//python/gilded_rose.py (replace the whole file)//
+
+from rdf_store import RDFItemStore
+
+
+class GildedRose(object):
+
+
+    def __init__(self, items):
+        self.items = items
+
+    def update_quality(self):
+        store = RDFItemStore()
+        uris = [store.item_to_rdf(item, index) for index, item in enumerate(self.items)]
+        store.update_quality()
+        for uri, item in zip(uris, self.items):
+            store.rdf_to_item(uri, item)
+
+
+class Item:
+    def __init__(self, name, sell_in, quality):
+        self.name = name
+        self.sell_in = sell_in
+        self.quality = quality
+
+    def __repr__(self):
+        return "%s, %s, %s" % (self.name, self.sell_in, self.quality)
+
+//python/rdf_store.py (replace the whole file)//
+
+from pathlib import Path
+
+from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib.namespace import RDF
+
+GR = Namespace("http://example.org/gilded-rose#")
+SCHEMA_PATH = Path(__file__).with_name("schema.ttl")
+
+MIN_QUALITY = 0
+MAX_QUALITY = 50
+
+
+def _increase(quality, amount):
+    if quality >= MAX_QUALITY:
+        return quality
+    return min(MAX_QUALITY, quality + amount)
+
+
+def _decrease(quality, amount):
+    return max(MIN_QUALITY, quality - amount)
+
+def _normal(quality, sell_in):
+    return _decrease(quality, 2 if sell_in < 0 else 1)
+
+
+def _conjured(quality, sell_in):
+    return _decrease(quality, 4 if sell_in < 0 else 2)
+
+
+def _aged_brie(quality, sell_in):
+    return _increase(quality, 2 if sell_in < 0 else 1)
+
+
+def _backstage_pass(quality, sell_in):
+    if sell_in < 0:
+        return MIN_QUALITY
+    if sell_in < 5:
+        return _increase(quality, 3)
+    if sell_in < 10:
+        return _increase(quality, 2)
+    return _increase(quality, 1)
+RULES = {
+    GR.NormalItem: _normal,
+    GR.Conjured: _conjured,
+    GR.AgedBrie: _aged_brie,
+    GR.BackstagePass: _backstage_pass,
+}
+
+
+class RDFItemStore:
+    def __init__(self):
+        self.graph = Graph()
+        self.graph.bind("gr", GR)
+        self._load_schema()
+
+    def _load_schema(self):
+        self.graph.parse(SCHEMA_PATH, format="turtle")
+
+    def item_to_rdf(self, item, item_id: int) -> URIRef:
+        uri = GR[f"item{item_id}"]
+        self.graph.add((uri, RDF.type, GR.Item))
+        self.graph.set((uri, GR.name, Literal(item.name)))
+        self.graph.set((uri, GR.sellIn, Literal(item.sell_in)))
+        self.graph.set((uri, GR.quality, Literal(item.quality)))
+        self.graph.set((uri, GR.itemType, self._determine_item_type(item.name)))
+        return uri
+
+    def rdf_to_item(self, item_uri: URIRef, item):
+        item.sell_in = self.graph.value(item_uri, GR.sellIn).toPython()
+        item.quality = self.graph.value(item_uri, GR.quality).toPython()
+
+    def update_quality(self):
+        for uri in list(self.graph.subjects(RDF.type, GR.Item)):
+            rule = RULES.get(self.graph.value(uri, GR.itemType))
+            if rule is None:
+                continue
+            sell_in = self.graph.value(uri, GR.sellIn).toPython() - 1
+            quality = self.graph.value(uri, GR.quality).toPython()
+            self.graph.set((uri, GR.sellIn, Literal(sell_in)))
+            self.graph.set((uri, GR.quality, Literal(rule(quality, sell_in))))
+
+    def save(self, path, fmt: str = "turtle"):
+        
+        self.graph.serialize(destination=str(path), format=fmt)
+
+    def load(self, path, fmt: str = "turtle"):
+        
+        self.graph = Graph()
+        self.graph.bind("gr", GR)
+        self.graph.parse(str(path), format=fmt)
+
+    def _determine_item_type(self, name: str) -> URIRef:
+        if name == "Aged Brie":
+            return GR.AgedBrie
+        if name.startswith("Sulfuras"):
+            return GR.Sulfuras
+        if name.startswith("Backstage passes"):
+            return GR.BackstagePass
+        if name.startswith("Conjured"):
+            return GR.Conjured
+        return GR.NormalItem
+
+python/schema.ttl (replace the final # TODO line with this)
+
+gr:Conjured a gr:ItemType ;
+    rdfs:label "Conjured" ;
+    rdfs:comment "Degrades in quality twice as fast as normal items" .
+
+python/tests/test_gilded_rose.py (replace the whole file)
+
+import pytest
+
+from gilded_rose import GildedRose, Item
+from rdf_store import GR, RDFItemStore
+
+PASS = "Backstage passes to a TAFKAL80ETC concert"
+SULFURAS = "Sulfuras, Hand of Ragnaros"
+
+
+@pytest.mark.parametrize(
+    "name, sell_in, quality, expected_sell_in, expected_quality",
+    [
+        ("foo", 0, 0, -1, 0),
+        ("foo", 5, 10, 4, 9),
+        ("foo", 0, 10, -1, 8),
+        ("Aged Brie", 2, 0, 1, 1),
+        ("Aged Brie", 0, 49, -1, 50),
+        (SULFURAS, -1, 80, -1, 80),
+        (PASS, 15, 20, 14, 21),
+        (PASS, 11, 20, 10, 21),
+        (PASS, 10, 20, 9, 22),
+        (PASS, 6, 20, 5, 22),
+        (PASS, 5, 49, 4, 50),
+        (PASS, 5, 20, 4, 23),
+        (PASS, 0, 20, -1, 0),
+        ("Conjured Mana Cake", 3, 6, 2, 4),
+        ("Conjured Mana Cake", 0, 6, -1, 2),
+        ("Conjured Mana Cake", 0, 3, -1, 0),
+    ],
+)
+def test_update_quality(name, sell_in, quality, expected_sell_in, expected_quality):
+    item = Item(name, sell_in, quality)
+    GildedRose([item]).update_quality()
+    assert (item.name, item.sell_in, item.quality) == (name, expected_sell_in, expected_quality)
+
+
+@pytest.mark.parametrize("fmt", ["turtle", "xml", "json-ld"])
+def test_save_and_load(tmp_path, fmt):
+    store = RDFItemStore()
+    uri = store.item_to_rdf(Item("Aged Brie", 2, 0), 0)
+    path = tmp_path / "inventory"
+    store.save(path, fmt)
+    restored = RDFItemStore()
+    restored.load(path, fmt)
+    assert restored.graph.value(uri, GR.itemType) == GR.AgedBrie
+    assert restored.graph.value(uri, GR.quality).toPython() == 0
+
+pytest.ini (replace the whole file)
+
+[pytest]
+testpaths = python/tests
+pythonpath = python
